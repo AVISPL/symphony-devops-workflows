@@ -113,6 +113,22 @@ jobs:
     # so need this trick to convert text input to an array
     runs-on: ${{ fromJSON(inputs.runs-on-labels) }}
 
+    # Never run two publishing builds ("deploy" or "release") of the same repository at the same time.
+    # GitHub-hosted runners run jobs in parallel, and concurrent publishing runs would:
+    # - race on the "snapshot" Git tag (delete + re-create): a step can fail because the other run
+    #   already deleted/created the tag, or the tag can end up on the older commit
+    # - push the "snapshot" Docker tag (and the same version tag when started in the same minute):
+    #   last push wins, so the tag can end up on the older build
+    # - both commit to the Kubernetes deployer repository: the second push can be rejected, or DEV
+    #   can end up running the older image
+    # A second run waits for the first one to finish (not cancelled). Note: GitHub keeps only one
+    # pending run per group, so if a third run arrives while one is waiting, the waiting one is cancelled
+    # "check" runs publish nothing, so each gets its own group (by run id) and is never blocked
+    # Job-level (not workflow-level) to avoid clashing with a concurrency group defined by the caller
+    concurrency:
+      group: build-npm-${{ github.repository }}-${{ inputs.mode == 'check' && github.run_id || 'publish' }}
+      cancel-in-progress: false
+
     steps:
       # WARNING checkout repository first because this action resets the checkout directory
       # (so other files written into it will be removed)
