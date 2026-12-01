@@ -275,9 +275,12 @@ jobs:
           password: ${{ secrets.dockerPassword }}
 
       # Docker build
+      # Use the no-sudo variant: on GitHub-hosted runners the runner user can run docker directly,
+      # and "sudo docker push" would not see the registry credentials written by docker/login-action
+      # (stored in the runner user's ~/.docker/config.json, not root's)
       - name: Docker build
         id: docker_build_tag_push
-        uses: ./.github/symphony-devops-workflows/actions/docker_build_tag_push
+        uses: ./.github/symphony-devops-workflows/actions/docker_build_tag_push_no_sudo
         with:
           docker-file: ${{ inputs.docker-file }}
           docker-build-other-options: '--build-arg REACT_APP_VERSION=${{ steps.compute_build_versions.outputs.short-version }}'
