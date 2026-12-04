@@ -8,7 +8,7 @@ inputs:
   java-version:
     description: 'Java version'
     required: false
-    default: '26.0.1'
+    default: '27.0.1.1'
   distribution:
     description: 'Distribution (e.g. "adopt")'
     required: false
@@ -16,11 +16,11 @@ inputs:
   downloadUrl:
     description: 'URL to download JDK archive. Should be used if `distribution` is custom.'
     required: false
-    default: 'https://download.java.net/java/GA/jdk26.0.1/458fda22e4c54d5ba572ab8d2b22eb83/8/GPL/openjdk-26.0.1_linux-x64_bin.tar.gz'
+    default: 'https://download.java.net/java/GA/jdk27.0.1.1/c3a705caf5044be8aa0b09e62be69b20/4/GPL/openjdk-27.0.1.1_linux-x64_bin.tar.gz'
   checkSum:
     description: 'SHA256 sum of archive.'
     required: false
-    default: '2f2802d57b5fc414f1ddf6648ba12cc9a6454cf67b32ac95407c018f2e6ab0b0'
+    default: '82172b79a4e4a8546e2538c525b63e020f419922a5d30f9873bbb832ce95637b'
 
 runs:
   using: "composite"
@@ -62,13 +62,29 @@ runs:
 
       # If we would cache downloaded JDK, we can first verify if cached version has correct checksum, before downloading
 
+    - name: Normalize version for setup-java
+      # actions/setup-java requires SemVer; JDK versions can have 4+ components
+      # (e.g. 27.0.1.1). Map extra components to SemVer build metadata (27.0.1+1).
+      if: inputs.distribution == 'custom'  && !endsWith(env.INSTALLED_JAVA_VER, inputs.java-version)
+      shell: bash
+      run: |
+        IFS='.' read -r -a parts <<< "${{ inputs.java-version }}"
+        if (( ${#parts[@]} > 3 )); then
+          extra=$(IFS='.'; echo "${parts[*]:3}")
+          semver="${parts[0]}.${parts[1]}.${parts[2]}+${extra}"
+        else
+          semver="${{ inputs.java-version }}"
+        fi
+        echo "Using setup-java version: $semver"
+        echo "SETUP_JAVA_VERSION=$semver" >> $GITHUB_ENV
+
     - name: Set up JDK
       uses: actions/setup-java@v5.0.0
       if: inputs.distribution == 'custom'  && !endsWith(env.INSTALLED_JAVA_VER, inputs.java-version)
       with:
         distribution: 'jdkfile'
         jdkFile: ${{ runner.temp }}/java_package.tar.gz
-        java-version: ${{ inputs.java-version }}
+        java-version: ${{ env.SETUP_JAVA_VERSION }}
         architecture: x64
         # Do NOT overwrite Maven settings.xml with auto-generated one
         overwrite-settings: false

@@ -1,0 +1,194 @@
+# This workflow takes a branch name, and tag value as inputs.
+# If the branch does not end with -p5, it will merge it with main or master branch (whichever available)
+# After merging (if applicable), it will tag and release the specified branch to repository this workflow was ran under.
+name: merge_branch_and_release
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch to release (e.g. release/6.32). Branches ending in -p5 are not merged."
+        required: true
+        type: string
+      tag:
+        description: "Tag to release; created if missing (e.g. v6.32.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: merge-and-release-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  merge-and-release:
+    runs-on: ubuntu-latest
+    env:
+      SOURCE_BRANCH: ${{ inputs.branch }}
+      RELEASE_TAG: ${{ inputs.tag }}
+      # The gh CLI reads its token from the GH_TOKEN env var (release creation)
+      GH_TOKEN: ${{ secrets.AVI_SYMPHONY_DEV_CI_TOKEN }}
+    steps:
+      - name: Check AVI_SYMPHONY_DEV_CI_TOKEN secret is set
+        env:
+          HAS_TOKEN: ${{ secrets.AVI_SYMPHONY_DEV_CI_TOKEN != '' }}
+        run: |
+          if [[ "$HAS_TOKEN" != "true" ]]; then
+            echo "::error::Secret AVI_SYMPHONY_DEV_CI_TOKEN is not set. It must be a token allowed to push to the protected main/master branch."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # git push uses the token checkout stores, so it must be AVI_SYMPHONY_DEV_CI_TOKEN
+          token: ${{ secrets.AVI_SYMPHONY_DEV_CI_TOKEN }}
+
+      - name: Resolve target branch and version
+        id: resolve
+        run: |
+          set -euo pipefail
+
+          # Source branch must exist
+          if ! git ls-remote --exit-code --heads origin "$SOURCE_BRANCH" >/dev/null 2>&1; then
+            echo "::error::Branch '$SOURCE_BRANCH' does not exist on origin."
+            exit 1
+          fi
+          git fetch origin "$SOURCE_BRANCH"
+          BRANCH_SHA="$(git rev-parse FETCH_HEAD)"
+
+          # Version = last segment of the branch name
+          #   release/6.32    -> 6.32
+          #   release/6.32-p5 -> 6.32-p5
+          VERSION="${SOURCE_BRANCH##*/}"
+          if [[ ! "$VERSION" =~ ^[0-9]+(\.[0-9]+)+(-p5)?$ ]]; then
+            echo "::error::Could not derive a version from branch '$SOURCE_BRANCH' (got '$VERSION'). Expected something like release/6.32 or release/6.32-p5."
+            exit 1
+          fi
+
+          # Branches ending in -p5 are released without merging
+          if [[ "$SOURCE_BRANCH" == *-p5 ]]; then
+            SKIP_MERGE=true
+            TARGET_BRANCH=""
+          else
+            SKIP_MERGE=false
+            # Pick main if it exists, otherwise master
+            if git ls-remote --exit-code --heads origin main >/dev/null 2>&1; then
+              TARGET_BRANCH=main
+            elif git ls-remote --exit-code --heads origin master >/dev/null 2>&1; then
+              TARGET_BRANCH=master
+            else
+              echo "::error::Neither 'main' nor 'master' exists on origin."
+              exit 1
+            fi
+          fi
+
+          # Tag must not already have a release
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::A release for tag '$RELEASE_TAG' already exists."
+            exit 1
+          fi
+
+          # Use the tag if it exists; otherwise it is created later
+          if git ls-remote --exit-code --tags origin "refs/tags/$RELEASE_TAG" >/dev/null 2>&1; then
+            TAG_EXISTS=true
+          else
+            TAG_EXISTS=false
+          fi
+
+          {
+            echo "target_branch=$TARGET_BRANCH"
+            echo "version=$VERSION"
+            echo "skip_merge=$SKIP_MERGE"
+            echo "branch_sha=$BRANCH_SHA"
+            echo "tag_exists=$TAG_EXISTS"
+          } >> "$GITHUB_OUTPUT"
+
+          if [[ "$SKIP_MERGE" == "true" ]]; then
+            echo "'$SOURCE_BRANCH' ends in -p5: skipping merge, releasing '$RELEASE_TAG' as Symphony v$VERSION"
+          else
+            echo "Merging '$SOURCE_BRANCH' into '$TARGET_BRANCH', releasing '$RELEASE_TAG' as Symphony v$VERSION"
+          fi
+
+      - name: Merge branch into target
+        id: merge
+        if: steps.resolve.outputs.skip_merge != 'true'
+        env:
+          TARGET_BRANCH: ${{ steps.resolve.outputs.target_branch }}
+        run: |
+          set -euo pipefail
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git fetch origin "$TARGET_BRANCH" "$SOURCE_BRANCH"
+          git checkout -B "$TARGET_BRANCH" "origin/$TARGET_BRANCH"
+
+          MSG="Merge branch '$SOURCE_BRANCH' into $TARGET_BRANCH"
+
+          # -X theirs: on conflicting lines, take the incoming branch's version
+          if ! git merge --no-ff -X theirs "origin/$SOURCE_BRANCH" -m "$MSG"; then
+            # -X theirs can't settle file-level conflicts (e.g. edited on one
+            # side, deleted on the other). Take the incoming side for those too.
+            echo "::warning::File-level conflicts found; taking '$SOURCE_BRANCH' version of each."
+            while IFS= read -r -d '' path; do
+              if git cat-file -e ":3:$path" 2>/dev/null; then
+                git checkout --theirs -- "$path"
+                git add -- "$path"
+              else
+                git rm --quiet -- "$path"
+              fi
+            done < <(git diff --name-only --diff-filter=U -z)
+
+            if [[ -n "$(git diff --name-only --diff-filter=U)" ]]; then
+              echo "::error::Could not resolve all conflicts automatically."
+              git merge --abort || true
+              exit 1
+            fi
+            git commit --no-edit -m "$MSG"
+          fi
+
+          git push origin "$TARGET_BRANCH"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub release
+        env:
+          # Merge commit for normal branches; branch tip for -p5 branches
+          TARGET_SHA: ${{ steps.merge.outputs.sha || steps.resolve.outputs.branch_sha }}
+          VERSION: ${{ steps.resolve.outputs.version }}
+          TAG_EXISTS: ${{ steps.resolve.outputs.tag_exists }}
+          SKIP_MERGE: ${{ steps.resolve.outputs.skip_merge }}
+          TARGET_BRANCH: ${{ steps.resolve.outputs.target_branch }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$TAG_EXISTS" == "true" ]]; then
+            # Release the existing tag where it already points
+            gh release create "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --title "Symphony v$VERSION" \
+              --notes "Symphony v$VERSION release"
+            TAG_NOTE="existing tag"
+          else
+            # Create the tag on the merge commit, or on the branch tip for -p5
+            gh release create "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$TARGET_SHA" \
+              --title "Symphony v$VERSION" \
+              --notes "Symphony v$VERSION release"
+            TAG_NOTE="created on \`$TARGET_SHA\`"
+          fi
+
+          {
+            echo "### Released Symphony v$VERSION"
+            if [[ "$SKIP_MERGE" == "true" ]]; then
+              echo "- \`$SOURCE_BRANCH\` ends in -p5: not merged"
+            else
+              echo "- Merged \`$SOURCE_BRANCH\` → \`$TARGET_BRANCH\` (\`$TARGET_SHA\`)"
+            fi
+            echo "- Tag: \`$RELEASE_TAG\` ($TAG_NOTE)"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -70,7 +70,7 @@ on:
           E.g. '[ "self-hosted", "linux" ]' for using AVI-SPLI self-hosted runner
         required: false
         type: string
-        default: '[ "self-hosted", "linux" ]'
+        default: '[ "ubuntu-latest" ]'
     #
     secrets:
       # WARNING: secret names do not seem to accept "-" or "_" characters (not documented)
@@ -99,6 +99,12 @@ on:
           User email to be used as Git committer. This is NOT the user email
           of the person who ran the workflow, see commit user name.
         required: true
+      dockerUser:
+        description: 'Username of user with access to harbor registry to manage respective images'
+        required: true
+      dockerPassword: 
+        description: 'Password of user with access to harbor registry to manage respective images'
+        required: true
 
 jobs:
   build:
@@ -106,6 +112,22 @@ jobs:
     # Note: GitHub does not allow to pass an object as job input (such as an array),
     # so need this trick to convert text input to an array
     runs-on: ${{ fromJSON(inputs.runs-on-labels) }}
+
+    # Never run two publishing builds ("deploy" or "release") of the same repository at the same time.
+    # GitHub-hosted runners run jobs in parallel, and concurrent publishing runs would:
+    # - race on the "snapshot" Git tag (delete + re-create): a step can fail because the other run
+    #   already deleted/created the tag, or the tag can end up on the older commit
+    # - push the "snapshot" Docker tag (and the same version tag when started in the same minute):
+    #   last push wins, so the tag can end up on the older build
+    # - both commit to the Kubernetes deployer repository: the second push can be rejected, or DEV
+    #   can end up running the older image
+    # A second run waits for the first one to finish (not cancelled). Note: GitHub keeps only one
+    # pending run per group, so if a third run arrives while one is waiting, the waiting one is cancelled
+    # "check" runs publish nothing, so each gets its own group (by run id) and is never blocked
+    # Job-level (not workflow-level) to avoid clashing with a concurrency group defined by the caller
+    concurrency:
+      group: build-npm-${{ github.repository }}-${{ inputs.mode == 'check' && github.run_id || 'publish' }}
+      cancel-in-progress: false
 
     steps:
       # WARNING checkout repository first because this action resets the checkout directory
@@ -259,10 +281,22 @@ jobs:
           git_delete_tag_if_exists: ${{ 'true' == steps.compute_job_options.outputs.git-tag-move }}
           github_token: '${{ secrets.ciToken }}'
 
+      - name: Login to Symphony Harbor Docker Registry
+        # Run docker build only when a docker file has been specified (not empty value)
+        if: ${{ !cancelled() && !failure() && inputs.docker-file != '' }}
+        uses: docker/login-action@v4.6.0
+        with:
+          registry: registry.vnocsymphony.com
+          username: ${{ secrets.dockerUser }}
+          password: ${{ secrets.dockerPassword }}
+
       # Docker build
+      # Use the no-sudo variant: on GitHub-hosted runners the runner user can run docker directly,
+      # and "sudo docker push" would not see the registry credentials written by docker/login-action
+      # (stored in the runner user's ~/.docker/config.json, not root's)
       - name: Docker build
         id: docker_build_tag_push
-        uses: ./.github/symphony-devops-workflows/actions/docker_build_tag_push
+        uses: ./.github/symphony-devops-workflows/actions/docker_build_tag_push_no_sudo
         with:
           docker-file: ${{ inputs.docker-file }}
           docker-build-other-options: '--build-arg REACT_APP_VERSION=${{ steps.compute_build_versions.outputs.short-version }}'
