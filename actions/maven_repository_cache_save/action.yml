@@ -1,0 +1,52 @@
+# Copyright (c) 2026 AVI-SPL Inc.
+# All Rights Reserved.
+#
+# Save the Maven local repository (~/.m2/repository) to the GitHub Actions cache
+# Used together with action maven_repository_cache_restore, which provides the inputs
+#
+# AVI-SPL artifacts (com/avispl) are NOT saved: they are always downloaded from Nexus,
+# so that a build never uses a leftover artifact of another build
+#
+# Does nothing on self-hosted runners (cache-primary-key is empty) and when the cache
+# already exists for the key (cache-hit is 'true')
+#
+# Prerequisites:
+# - should run after the mvn commands which download the dependencies of the build
+name: 'Maven repository cache save'
+description: 'Save the Maven local repository, without AVI-SPL artifacts, to the GitHub Actions cache'
+
+inputs:
+  cache-primary-key:
+    description: 'Output cache-primary-key of action maven_repository_cache_restore'
+    required: true
+  cache-hit:
+    description: 'Output cache-hit of action maven_repository_cache_restore'
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    # Moved and not deleted, because following steps of the job may still need them
+    - name: Set AVI-SPL artifacts aside
+      if: inputs.cache-primary-key != '' && inputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        if [ -d "${HOME}/.m2/repository/com/avispl" ]; then
+          mv "${HOME}/.m2/repository/com/avispl" "${RUNNER_TEMP}/maven-repository-com-avispl"
+        fi
+
+    - name: Save Maven local repository
+      if: inputs.cache-primary-key != '' && inputs.cache-hit != 'true'
+      uses: actions/cache/save@v6.1.0
+      with:
+        path: ~/.m2/repository
+        key: ${{ inputs.cache-primary-key }}
+
+    - name: Put AVI-SPL artifacts back
+      if: always() && inputs.cache-primary-key != '' && inputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        if [ -d "${RUNNER_TEMP}/maven-repository-com-avispl" ]; then
+          mkdir -p "${HOME}/.m2/repository/com"
+          mv "${RUNNER_TEMP}/maven-repository-com-avispl" "${HOME}/.m2/repository/com/avispl"
+        fi

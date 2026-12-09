@@ -1,0 +1,40 @@
+# Copyright (c) 2026 AVI-SPL Inc.
+# All Rights Reserved.
+#
+# Restore the Maven local repository (~/.m2/repository) from the GitHub Actions cache
+# Used together with action maven_repository_cache_save, which saves it
+#
+# Only done on GitHub cloud runners: their local repository is empty at the start of
+# each job, so a build downloads all its dependencies again. Self-hosted runners keep
+# their local repository between jobs and do not need this cache.
+#
+# Prerequisites:
+# - repository must be checked out (cache key is computed from the pom.xml files)
+# - must run before the first mvn command of the job
+name: 'Maven repository cache restore'
+description: 'Restore the Maven local repository from the GitHub Actions cache (GitHub cloud runners only)'
+
+outputs:
+  cache-primary-key:
+    description: 'Key to save the cache with (input of action maven_repository_cache_save). Empty on self-hosted runners'
+    value: ${{ steps.restore.outputs.cache-primary-key }}
+  cache-hit:
+    description: >
+      'true' when a cache was found for the exact key, in which case there is nothing new to save
+      (input of action maven_repository_cache_save)
+    value: ${{ steps.restore.outputs.cache-hit }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Restore Maven local repository
+      id: restore
+      if: runner.environment == 'github-hosted'
+      uses: actions/cache/restore@v6.1.0
+      with:
+        path: ~/.m2/repository
+        # A change in any pom.xml gives a new key: the most recent cache is then restored
+        # through restore-keys, and a new cache is saved with the dependencies added by the build
+        key: maven-repository-${{ runner.os }}-${{ hashFiles('**/pom.xml') }}
+        restore-keys: |
+          maven-repository-${{ runner.os }}-

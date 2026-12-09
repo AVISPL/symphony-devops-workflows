@@ -163,6 +163,12 @@ jobs:
           # Indicate where to check out project to
           path: ./.github/symphony-devops-workflows
 
+      # Must run before the first mvn command of the job
+      - name: Restore Maven repository cache
+        id: maven_repository_cache
+        if: ${{ steps.check.outputs.continue == 'true' }}
+        uses: ./.github/symphony-devops-workflows/actions/maven_repository_cache_restore
+
       - name: Setup JDK
         if: ${{ steps.check.outputs.continue == 'true' }}
         uses: ./.github/symphony-devops-workflows/actions/setup_jdk
@@ -212,6 +218,13 @@ jobs:
         env:
           SONAR_TOKEN: ${{ secrets.sonarToken }}
         run: mvn -B verify org.sonarsource.scanner.maven:sonar-maven-plugin:sonar -Duser.timezone=UTC
+
+      - name: Save Maven repository cache
+        if: ${{ steps.check.outputs.continue == 'true' }}
+        uses: ./.github/symphony-devops-workflows/actions/maven_repository_cache_save
+        with:
+          cache-primary-key: ${{ steps.maven_repository_cache.outputs.cache-primary-key }}
+          cache-hit: ${{ steps.maven_repository_cache.outputs.cache-hit }}
 
       # Check the Quality Gate status.
       - name: SonarQube quality gate check

@@ -239,6 +239,11 @@ jobs:
           # Indicate where to check out project to
           path: ./.github/symphony-devops-workflows
 
+      # Must run before the first mvn command of the job
+      - name: Restore Maven repository cache
+        id: maven_repository_cache
+        uses: ./.github/symphony-devops-workflows/actions/maven_repository_cache_restore
+
       - name: Setup JDK
         uses: ./.github/symphony-devops-workflows/actions/setup_jdk
         with:
@@ -371,6 +376,12 @@ jobs:
           git_delete_tag_if_exists: 'true'
           github_token: ${{ secrets.userToken }}
           mvn-output-file: ${{ inputs.mvn-output-file }}
+
+      - name: Save Maven repository cache
+        uses: ./.github/symphony-devops-workflows/actions/maven_repository_cache_save
+        with:
+          cache-primary-key: ${{ steps.maven_repository_cache.outputs.cache-primary-key }}
+          cache-hit: ${{ steps.maven_repository_cache.outputs.cache-hit }}
 
       # Update version.txt (custom step that only applies to modules such as symphony-commproxy)
       - name: Update version.txt if exists
