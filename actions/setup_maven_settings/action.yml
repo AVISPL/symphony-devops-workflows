@@ -5,10 +5,11 @@ name: 'Setup Maven Settings'
 description: |
   Reusable action to help with configuring Maven within a given workflow.
   Besides Nexus credentials, it:
-  - restricts the Nexus repositories (avi-spl.releases / avi-spl.snapshots) to AVI-SPL artifacts only,
+  - restricts the Nexus repositories (avi-spl.releases / avi-spl.snapshots) to the artifacts hosted on Nexus
+    (AVI-SPL artifacts and third-party artifacts not available on Maven Central),
     so public artifacts are resolved directly from Maven Central instead of causing 404 requests on Nexus
     (Maven Resolver "remote repository filtering", requires Maven 3.9+, ignored by older versions)
-  - caches the local Maven repository (~/.m2/repository) between workflow runs
+  - caches the local Maven repository (~/.m2/repository) between workflow runs on GitHub-hosted runners
 
 inputs:
   nexus-user:
@@ -21,10 +22,16 @@ inputs:
     description: |
       Newline-separated artifact path prefixes which are allowed to be resolved from the Nexus repositories
       (e.g. "/com/avispl" for groupId "com.avispl" and all its sub-groups). Set to empty string to disable filtering.
+      Any artifact hosted on Nexus but not available on Maven Central must be covered by one of these prefixes.
     required: false
-    default: '/com/avispl'
+    default: |
+      /com/avispl
+      /com/logitech
+      /org/icmp4j
   cache-maven-repository:
-    description: 'Whether to cache the local Maven repository (~/.m2/repository) between workflow runs'
+    description: |
+      Whether to cache the local Maven repository (~/.m2/repository) between workflow runs.
+      Only applies to GitHub-hosted runners: self-hosted runners keep their local Maven repository between runs.
     required: false
     default: 'true'
 runs:
@@ -44,7 +51,7 @@ runs:
             "password": "${{ inputs.nexus-password }}"
           }]
 
-    - name: Restrict Nexus repositories to AVI-SPL artifacts
+    - name: Restrict Nexus repositories to artifacts hosted on Nexus
       if: inputs.nexus-artifact-prefixes != ''
       shell: bash
       env:
@@ -53,19 +60,17 @@ runs:
         filter_dir="$RUNNER_TEMP/maven-remote-repository-filters"
         mkdir -p "$filter_dir"
         for repository_id in avi-spl.releases avi-spl.snapshots; do
-          printf '%s\n' "$NEXUS_ARTIFACT_PREFIXES" > "$filter_dir/prefixes-$repository_id.txt"
+          printf '%s\n' "$NEXUS_ARTIFACT_PREFIXES" | grep -v '^[[:space:]]*$' > "$filter_dir/prefixes-$repository_id.txt"
         done
         # MAVEN_ARGS is read by Maven 3.9+ on every mvn invocation
         echo "MAVEN_ARGS=${MAVEN_ARGS:+$MAVEN_ARGS }-Daether.remoteRepositoryFilter.prefixes=true -Daether.remoteRepositoryFilter.prefixes.basedir=$filter_dir" >> "$GITHUB_ENV"
 
     - name: Cache local Maven repository
-      if: inputs.cache-maven-repository == 'true'
+      if: inputs.cache-maven-repository == 'true' && runner.environment == 'github-hosted'
       uses: actions/cache@v6.1.0
       with:
-        # AVI-SPL artifacts are excluded so that SNAPSHOT and freshly released versions are always resolved from Nexus
-        path: |
-          ~/.m2/repository
-          !~/.m2/repository/com/avispl
+        # Cached SNAPSHOT versions are still checked against Nexus according to the repository update policy (or -U)
+        path: ~/.m2/repository
         key: maven-${{ runner.os }}-${{ hashFiles('**/pom.xml') }}
         restore-keys: |
           maven-${{ runner.os }}-
