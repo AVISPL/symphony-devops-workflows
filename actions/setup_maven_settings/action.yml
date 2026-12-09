@@ -15,6 +15,30 @@ inputs:
 runs:
   using: "composite"
   steps:
+    # Without this, Maven asks Nexus first for every artifact of the build, because the
+    # Nexus repositories are declared in the pom.xml files and Maven Central comes last.
+    # About 95% of these requests are for public artifacts that Nexus does not host: each
+    # one is answered 404 and counts against the usage limit of Nexus Community Edition
+    # (100,000 requests per day, above which Nexus refuses to deploy new artifacts).
+    #
+    # Maven's remote repository filter (Maven 3.9+) restricts each Nexus repository to the
+    # path prefixes listed in nexus-hosted-prefixes.txt. Repositories without a prefixes
+    # file, such as Maven Central, are not filtered. MAVEN_ARGS applies the options to every
+    # mvn command of the job; Maven older than 3.9 ignores MAVEN_ARGS and builds as before.
+    #
+    # WARNING keep this step first: GITHUB_ACTION_PATH is only reliable before a step that
+    # uses another action
+    - name: Limit Nexus requests to the artifacts hosted in Nexus
+      shell: bash
+      run: |
+        filters_dir="${RUNNER_TEMP}/maven-remote-repository-filters"
+        mkdir -p "${filters_dir}"
+        # File name is prefixes-<repository id>.txt, with the repository ids of the pom.xml files
+        for repository_id in avi-spl.releases avi-spl.snapshots; do
+          cp "${GITHUB_ACTION_PATH}/nexus-hosted-prefixes.txt" "${filters_dir}/prefixes-${repository_id}.txt"
+        done
+        echo "MAVEN_ARGS=${MAVEN_ARGS:+${MAVEN_ARGS} }-Daether.remoteRepositoryFilter.prefixes=true -Daether.remoteRepositoryFilter.prefixes.basedir=${filters_dir}" >> "${GITHUB_ENV}"
+
     - name: Setup Maven settings
       uses: s4u/maven-settings-action@v3.0.0
       with:

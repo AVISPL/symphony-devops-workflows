@@ -1,0 +1,17 @@
+# Path prefixes of the artifacts hosted in AVI-SPL Nexus (nexus.vnocsymphony.com).
+#
+# Maven asks the Nexus repositories "avi-spl.releases" and "avi-spl.snapshots" only for
+# artifacts whose repository path starts with one of these prefixes. Everything else is
+# resolved from the other repositories of the build (Maven Central) without a request to
+# Nexus. See actions/setup_maven_settings/action.yml.
+#
+# An artifact hosted in Nexus under a prefix that is NOT listed here fails to resolve with
+# "Could not find artifact ... in central": add its prefix below (one per line, the groupId
+# with "/" instead of ".", starting with "/").
+
+# AVI-SPL artifacts
+/com/avispl
+
+# Third-party artifacts uploaded to Nexus
+/com/logitech
+/org/icmp4j
