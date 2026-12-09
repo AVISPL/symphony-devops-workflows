@@ -3,7 +3,12 @@
 #
 name: 'Setup Maven Settings'
 description: |
-  Reusable action to help with configuring Maven within a given workflow
+  Reusable action to help with configuring Maven within a given workflow.
+  Besides Nexus credentials, it:
+  - restricts the Nexus repositories (avi-spl.releases / avi-spl.snapshots) to AVI-SPL artifacts only,
+    so public artifacts are resolved directly from Maven Central instead of causing 404 requests on Nexus
+    (Maven Resolver "remote repository filtering", requires Maven 3.9+, ignored by older versions)
+  - caches the local Maven repository (~/.m2/repository) between workflow runs
 
 inputs:
   nexus-user:
@@ -12,6 +17,16 @@ inputs:
   nexus-password:
     description: 'password of nexus user'
     required: true
+  nexus-artifact-prefixes:
+    description: |
+      Newline-separated artifact path prefixes which are allowed to be resolved from the Nexus repositories
+      (e.g. "/com/avispl" for groupId "com.avispl" and all its sub-groups). Set to empty string to disable filtering.
+    required: false
+    default: '/com/avispl'
+  cache-maven-repository:
+    description: 'Whether to cache the local Maven repository (~/.m2/repository) between workflow runs'
+    required: false
+    default: 'true'
 runs:
   using: "composite"
   steps:
@@ -28,3 +43,29 @@ runs:
             "username": "${{ inputs.nexus-user }}",
             "password": "${{ inputs.nexus-password }}"
           }]
+
+    - name: Restrict Nexus repositories to AVI-SPL artifacts
+      if: inputs.nexus-artifact-prefixes != ''
+      shell: bash
+      env:
+        NEXUS_ARTIFACT_PREFIXES: ${{ inputs.nexus-artifact-prefixes }}
+      run: |
+        filter_dir="$RUNNER_TEMP/maven-remote-repository-filters"
+        mkdir -p "$filter_dir"
+        for repository_id in avi-spl.releases avi-spl.snapshots; do
+          printf '%s\n' "$NEXUS_ARTIFACT_PREFIXES" > "$filter_dir/prefixes-$repository_id.txt"
+        done
+        # MAVEN_ARGS is read by Maven 3.9+ on every mvn invocation
+        echo "MAVEN_ARGS=${MAVEN_ARGS:+$MAVEN_ARGS }-Daether.remoteRepositoryFilter.prefixes=true -Daether.remoteRepositoryFilter.prefixes.basedir=$filter_dir" >> "$GITHUB_ENV"
+
+    - name: Cache local Maven repository
+      if: inputs.cache-maven-repository == 'true'
+      uses: actions/cache@v6.1.0
+      with:
+        # AVI-SPL artifacts are excluded so that SNAPSHOT and freshly released versions are always resolved from Nexus
+        path: |
+          ~/.m2/repository
+          !~/.m2/repository/com/avispl
+        key: maven-${{ runner.os }}-${{ hashFiles('**/pom.xml') }}
+        restore-keys: |
+          maven-${{ runner.os }}-
