@@ -213,8 +213,22 @@ jobs:
              path=$(find . -name 'pom.xml' -not -path "*/target/*")
              cd ${path//pom.xml/}
           fi
-          # following will run maven command to determine if there are child modules and puts result into modules array
-          modules=$(mvn -q -Dexec.executable="echo" -Dexec.args='${project.artifactId}' org.codehaus.mojo:exec-maven-plugin:1.3.1:exec)
+          # Prints the artifactId of the pom in the given directory, then those of its child modules (recursively).
+          # Reads the pom files directly: running a Maven plugin here would resolve every dependency first, which is slow.
+          list_artifact_ids() {
+             local pom="$1/pom.xml"
+             local modules_xpath="/*[local-name()='project']/*[local-name()='modules']/*[local-name()='module']"
+             local count i module
+             # printf adds the line break some xmllint versions leave out
+             printf '%s\n' "$(xmllint --xpath "normalize-space(/*[local-name()='project']/*[local-name()='artifactId'])" "$pom")"
+             count=$(xmllint --xpath "count(${modules_xpath})" "$pom")
+             for ((i = 1; i <= count; i++)); do
+                module=$(xmllint --xpath "normalize-space((${modules_xpath})[$i])" "$pom")
+                list_artifact_ids "$1/${module%/pom.xml}"
+             done
+          }
+          # determine if there are child modules and put the result into modules array
+          modules=$(list_artifact_ids .)
           version=${{ steps.new-version.outputs.VERSION }}
           cd $GITHUB_WORKSPACE/${{ env.BASE_REPOSITORY }}/release_modules/
           # if there are child modules, add them to modules.txt with their respective parent version
