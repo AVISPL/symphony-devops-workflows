@@ -201,11 +201,20 @@ jobs:
           fi
           # read the version from pom.xml directly (Maven would load parent and imported poms first, which is slow);
           # a pom without its own version inherits it from its parent
-          project_xpath="/*[local-name()='project']"
-          version=$(xmllint --xpath "normalize-space(${project_xpath}/*[local-name()='version'])" pom.xml)
-          if [ -z "$version" ]; then
-             version=$(xmllint --xpath "normalize-space(${project_xpath}/*[local-name()='parent']/*[local-name()='version'])" pom.xml)
-          fi
+          version=$(python3 - <<'EOF'
+          import xml.etree.ElementTree as ET
+
+          def child(element, name):
+              # pom elements are namespaced ("{http://maven.apache.org/POM/4.0.0}version"), so match the local name
+              return next((c for c in element if c.tag.split('}')[-1] == name), None) if element is not None else None
+
+          project = ET.parse('pom.xml').getroot()
+          version = child(project, 'version')
+          if version is None:
+              version = child(child(project, 'parent'), 'version')
+          print((version.text or '').strip() if version is not None else '')
+          EOF
+          )
           # a version built from properties (e.g. "${revision}") needs Maven to resolve it, so stop rather than record a wrong version
           if [ -z "$version" ] || [[ "$version" == *'${'* ]]; then
              echo "Could not read a literal version from pom.xml (found '$version')"
@@ -224,22 +233,29 @@ jobs:
              path=$(find . -name 'pom.xml' -not -path "*/target/*")
              cd ${path//pom.xml/}
           fi
-          # Prints the artifactId of the pom in the given directory, then those of its child modules (recursively).
-          # Reads the pom files directly: running a Maven plugin here would resolve every dependency first, which is slow.
-          list_artifact_ids() {
-             local pom="$1/pom.xml"
-             local modules_xpath="/*[local-name()='project']/*[local-name()='modules']/*[local-name()='module']"
-             local count i module
-             # printf adds the line break some xmllint versions leave out
-             printf '%s\n' "$(xmllint --xpath "normalize-space(/*[local-name()='project']/*[local-name()='artifactId'])" "$pom")"
-             count=$(xmllint --xpath "count(${modules_xpath})" "$pom")
-             for ((i = 1; i <= count; i++)); do
-                module=$(xmllint --xpath "normalize-space((${modules_xpath})[$i])" "$pom")
-                list_artifact_ids "$1/${module%/pom.xml}"
-             done
-          }
-          # determine if there are child modules and put the result into modules array
-          modules=$(list_artifact_ids .)
+          # determine if there are child modules and put the result into modules array: prints the artifactId of this pom,
+          # then those of its child modules (recursively). Reads the pom files directly: running a Maven plugin here
+          # would resolve every dependency first, which is slow.
+          modules=$(python3 - <<'EOF'
+          import os
+          import xml.etree.ElementTree as ET
+
+          def children(element, name):
+              # pom elements are namespaced ("{http://maven.apache.org/POM/4.0.0}module"), so match the local name
+              return [c for c in element if c.tag.split('}')[-1] == name] if element is not None else []
+
+          def print_artifact_ids(directory):
+              project = ET.parse(os.path.join(directory, 'pom.xml')).getroot()
+              print(children(project, 'artifactId')[0].text.strip())
+              for modules in children(project, 'modules'):
+                  for module in children(modules, 'module'):
+                      path = os.path.join(directory, module.text.strip())
+                      # a module may name its pom.xml rather than its directory
+                      print_artifact_ids(os.path.dirname(path) if path.endswith('.xml') else path)
+
+          print_artifact_ids('.')
+          EOF
+          )
           version=${{ steps.new-version.outputs.VERSION }}
           cd $GITHUB_WORKSPACE/${{ env.BASE_REPOSITORY }}/release_modules/
           # if there are child modules, add them to modules.txt with their respective parent version
