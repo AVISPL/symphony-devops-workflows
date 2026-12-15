@@ -199,7 +199,18 @@ jobs:
              path=$(find . -name 'pom.xml' -not -path "*/target/*")
              cd ${path//pom.xml/}
           fi
-          version=$(mvn help:evaluate -Dexpression=project.version -q -DforceStdout)
+          # read the version from pom.xml directly (Maven would load parent and imported poms first, which is slow);
+          # a pom without its own version inherits it from its parent
+          project_xpath="/*[local-name()='project']"
+          version=$(xmllint --xpath "normalize-space(${project_xpath}/*[local-name()='version'])" pom.xml)
+          if [ -z "$version" ]; then
+             version=$(xmllint --xpath "normalize-space(${project_xpath}/*[local-name()='parent']/*[local-name()='version'])" pom.xml)
+          fi
+          # a version built from properties (e.g. "${revision}") needs Maven to resolve it, so stop rather than record a wrong version
+          if [ -z "$version" ] || [[ "$version" == *'${'* ]]; then
+             echo "Could not read a literal version from pom.xml (found '$version')"
+             exit 1
+          fi
           echo "The new version of ${{ inputs.symphony-module-name }} module is $version"
           echo "VERSION=$version" >> $GITHUB_OUTPUT
 
