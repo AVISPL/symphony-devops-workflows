@@ -175,7 +175,7 @@ jobs:
           # GitHub API has a rate limit (though it is high) so we should be cautious to not call the API too many times 
           # https://docs.github.com/en/developers/apps/building-github-apps/rate-limits-for-github-apps
           wait-for-completion-interval: 10s
-          wait-for-completion-timeout: 10m
+          wait-for-completion-timeout: 15m
           display-workflow-run-url-interval: 10s
 
       # checking out the module again in order to get latest updated version from previous release step
@@ -199,7 +199,27 @@ jobs:
              path=$(find . -name 'pom.xml' -not -path "*/target/*")
              cd ${path//pom.xml/}
           fi
-          version=$(mvn help:evaluate -Dexpression=project.version -q -DforceStdout)
+          # read the version from pom.xml directly (Maven would load parent and imported poms first, which is slow);
+          # a pom without its own version inherits it from its parent
+          version=$(python3 - <<'EOF'
+          import xml.etree.ElementTree as ET
+
+          def child(element, name):
+              # pom elements are namespaced ("{http://maven.apache.org/POM/4.0.0}version"), so match the local name
+              return next((c for c in element if c.tag.split('}')[-1] == name), None) if element is not None else None
+
+          project = ET.parse('pom.xml').getroot()
+          version = child(project, 'version')
+          if version is None:
+              version = child(child(project, 'parent'), 'version')
+          print((version.text or '').strip() if version is not None else '')
+          EOF
+          )
+          # a version built from properties (e.g. "${revision}") needs Maven to resolve it, so stop rather than record a wrong version
+          if [ -z "$version" ] || [[ "$version" == *'${'* ]]; then
+             echo "Could not read a literal version from pom.xml (found '$version')"
+             exit 1
+          fi
           echo "The new version of ${{ inputs.symphony-module-name }} module is $version"
           echo "VERSION=$version" >> $GITHUB_OUTPUT
 
@@ -213,8 +233,29 @@ jobs:
              path=$(find . -name 'pom.xml' -not -path "*/target/*")
              cd ${path//pom.xml/}
           fi
-          # following will run maven command to determine if there are child modules and puts result into modules array
-          modules=$(mvn -q -Dexec.executable="echo" -Dexec.args='${project.artifactId}' org.codehaus.mojo:exec-maven-plugin:1.3.1:exec)
+          # determine if there are child modules and put the result into modules array: prints the artifactId of this pom,
+          # then those of its child modules (recursively). Reads the pom files directly: running a Maven plugin here
+          # would resolve every dependency first, which is slow.
+          modules=$(python3 - <<'EOF'
+          import os
+          import xml.etree.ElementTree as ET
+
+          def children(element, name):
+              # pom elements are namespaced ("{http://maven.apache.org/POM/4.0.0}module"), so match the local name
+              return [c for c in element if c.tag.split('}')[-1] == name] if element is not None else []
+
+          def print_artifact_ids(directory):
+              project = ET.parse(os.path.join(directory, 'pom.xml')).getroot()
+              print(children(project, 'artifactId')[0].text.strip())
+              for modules in children(project, 'modules'):
+                  for module in children(modules, 'module'):
+                      path = os.path.join(directory, module.text.strip())
+                      # a module may name its pom.xml rather than its directory
+                      print_artifact_ids(os.path.dirname(path) if path.endswith('.xml') else path)
+
+          print_artifact_ids('.')
+          EOF
+          )
           version=${{ steps.new-version.outputs.VERSION }}
           cd $GITHUB_WORKSPACE/${{ env.BASE_REPOSITORY }}/release_modules/
           # if there are child modules, add them to modules.txt with their respective parent version

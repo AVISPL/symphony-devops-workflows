@@ -1,0 +1,335 @@
+# Reusable workflow: rotates a repository's develop branch onto a release branch.
+#
+# Given a repository and a release branch such as release/6.32, this workflow:
+#   1. renames the repository's develop branch to develop-6.32
+#   2. recreates develop from release/6.32
+#   3. makes the new develop the repository's default branch
+#   4. bumps the minor version in develop's pom.xml files (e.g. 3.1.0.2604221529 -> 3.2.0-SNAPSHOT)
+#   5. keeps push-triggered workflows (e.g. deploy_branch_on_push.maven.workflow.yml) from
+#      running for the new develop
+#
+# If the release branch does not exist in the repository, all of this is skipped and the
+# run ends successfully without changing anything.
+#
+# Steps 2 and 4 are a single push: the version bump is committed on top of the release
+# branch and pushed as the new develop. That commit message carries "[skip ci]", so GitHub
+# does not start push-triggered workflows (including the deploy workflow) for it.
+#
+# Called from AVISPL/symphony-devops-workflows-private (symphony_rotate_develop_branch.yml)
+# for every repository listed in release_modules/modules.txt.
+#
+# Requirements:
+#   - The ciToken secret must belong to a user with ADMIN rights on the target repository
+#     (renaming the default branch and changing the default branch need admin).
+#   - Only Maven projects (with a pom.xml at the repository root) are supported.
+#
+# Note: GitHub moves branch protection rules, and retargets open pull requests, from develop
+# to develop-X.Y when develop is renamed. The new develop starts without the old
+# branch-protection rules (rulesets matched by name pattern still apply).
+name: rotate_develop_branch_reusable
+
+on:
+  workflow_call:
+    inputs:
+      repository:
+        description: "Repository to rotate: a name (owner defaults to the caller's owner) or owner/name"
+        required: true
+        type: string
+      branch:
+        description: "Release branch to recreate develop from (e.g. release/6.32)"
+        required: true
+        type: string
+      dry-run:
+        description: "Only run the checks and show what would change"
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      ciToken:
+        description: "Token with admin rights on the target repository"
+        required: true
+
+jobs:
+  # Everything below is skipped (not failed) when the input branch does not exist
+  check-branch:
+    runs-on: ubuntu-latest
+    outputs:
+      exists: ${{ steps.check.outputs.exists }}
+      repository: ${{ steps.check.outputs.repository }}
+    steps:
+      - name: Check ciToken secret is set
+        env:
+          HAS_TOKEN: ${{ secrets.ciToken != '' }}
+        run: |
+          if [[ "$HAS_TOKEN" != "true" ]]; then
+            echo "::error::Secret ciToken is not set. It must be a token with admin rights on the target repository."
+            exit 1
+          fi
+
+      - name: Check that the input branch exists
+        id: check
+        env:
+          REPO_INPUT: ${{ inputs.repository }}
+          SOURCE_BRANCH: ${{ inputs.branch }}
+          OWNER: ${{ github.repository_owner }}
+          GH_TOKEN: ${{ secrets.ciToken }}
+        run: |
+          set -euo pipefail
+          TARGET_REPO="$(xargs <<<"$REPO_INPUT")"
+          [[ "$TARGET_REPO" == */* ]] || TARGET_REPO="$OWNER/$TARGET_REPO"
+          echo "repository=$TARGET_REPO" >> "$GITHUB_OUTPUT"
+
+          if ! gh api "repos/$TARGET_REPO" >/dev/null; then
+            echo "::error::Repository '$TARGET_REPO' does not exist or ciToken cannot read it."
+            exit 1
+          fi
+
+          # Exact ref match (matching-refs is a prefix search)
+          if gh api "repos/$TARGET_REPO/git/matching-refs/heads/$SOURCE_BRANCH" \
+               --jq ".[].ref" | grep -qxF "refs/heads/$SOURCE_BRANCH"; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Branch '$SOURCE_BRANCH' does not exist in $TARGET_REPO; skipping."
+            echo "### $TARGET_REPO: skipped, branch \`$SOURCE_BRANCH\` does not exist" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  rotate-develop:
+    needs: check-branch
+    if: needs.check-branch.outputs.exists == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: rotate-develop-${{ needs.check-branch.outputs.repository }}
+      cancel-in-progress: false
+    env:
+      TARGET_REPO: ${{ needs.check-branch.outputs.repository }}
+      SOURCE_BRANCH: ${{ inputs.branch }}
+      OLD_DEVELOP: develop
+      # The gh CLI reads its token from GH_TOKEN
+      GH_TOKEN: ${{ secrets.ciToken }}
+    steps:
+      - name: Pre-flight checks
+        id: resolve
+        run: |
+          set -euo pipefail
+
+          # Version suffix = last segment of the branch name: release/6.32 -> 6.32
+          SUFFIX="${SOURCE_BRANCH##*/}"
+          if [[ ! "$SUFFIX" =~ ^[0-9]+(\.[0-9]+)+(-[A-Za-z0-9]+)?$ ]]; then
+            echo "::error::Could not derive a version from branch '$SOURCE_BRANCH' (got '$SUFFIX'). Expected something like release/6.32."
+            exit 1
+          fi
+          ARCHIVE_BRANCH="${OLD_DEVELOP}-${SUFFIX}"
+
+          REPO_JSON="$(gh api "repos/$TARGET_REPO")"
+          DEFAULT_BRANCH="$(jq -r .default_branch <<<"$REPO_JSON")"
+          IS_ADMIN="$(jq -r .permissions.admin <<<"$REPO_JSON")"
+
+          if [[ "$IS_ADMIN" != "true" ]]; then
+            echo "::error::ciToken does not have admin rights on $TARGET_REPO (needed to rename the default branch)."
+            exit 1
+          fi
+          if [[ "$DEFAULT_BRANCH" != "$OLD_DEVELOP" ]]; then
+            echo "::error::The default branch of $TARGET_REPO is '$DEFAULT_BRANCH', not '$OLD_DEVELOP'. Refusing to continue."
+            exit 1
+          fi
+          # A renamed branch redirects, so check the exact ref rather than the branches API
+          if gh api "repos/$TARGET_REPO/git/matching-refs/heads/$ARCHIVE_BRANCH" \
+               --jq ".[].ref" | grep -qxF "refs/heads/$ARCHIVE_BRANCH"; then
+            echo "::error::Branch '$ARCHIVE_BRANCH' already exists in $TARGET_REPO. Was this release already rotated?"
+            exit 1
+          fi
+
+          echo "archive_branch=$ARCHIVE_BRANCH" >> "$GITHUB_OUTPUT"
+          echo "$TARGET_REPO: will rename '$OLD_DEVELOP' -> '$ARCHIVE_BRANCH' and recreate '$OLD_DEVELOP' from '$SOURCE_BRANCH'"
+
+      - name: Checkout release branch
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ needs.check-branch.outputs.repository }}
+          ref: ${{ inputs.branch }}
+          fetch-depth: 1
+          # git push uses the token checkout stores
+          token: ${{ secrets.ciToken }}
+
+      - name: Bump minor version (local commit only)
+        id: bump
+        run: |
+          set -euo pipefail
+          if [[ ! -f pom.xml ]]; then
+            echo "::error::$TARGET_REPO has no pom.xml at its root; only Maven projects are supported."
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+
+          TOKEN = re.compile(
+              r"<!--.*?-->|<\?.*?\?>|<!\[CDATA\[.*?\]\]>|<!DOCTYPE[^>]*>"
+              r"|<(/?)([A-Za-z_][\w:.-]*)[^>]*?(/?)>",
+              re.S,
+          )
+
+          def spans(text, wanted):
+              """Map each wanted element path (tuple of tag names from the root)
+              to the (start, end) span of its text content, first match only."""
+              found, stack, open_at = {}, [], {}
+              for m in TOKEN.finditer(text):
+                  closing, name, selfclosing = m.group(1), m.group(2), m.group(3)
+                  if name is None:
+                      continue  # comment, processing instruction, CDATA, doctype
+                  name = name.split(":")[-1]
+                  if closing:
+                      path = tuple(stack)
+                      if path in open_at and path not in found:
+                          found[path] = (open_at.pop(path), m.start())
+                      if stack:
+                          stack.pop()
+                  elif not selfclosing:
+                      stack.append(name)
+                      path = tuple(stack)
+                      if path in wanted and path not in found:
+                          open_at[path] = m.end()
+              return found
+
+          VERSION = ("project", "version")
+          ARTIFACT = ("project", "artifactId")
+          PARENT_VERSION = ("project", "parent", "version")
+          PARENT_ARTIFACT = ("project", "parent", "artifactId")
+          WANTED = {VERSION, ARTIFACT, PARENT_VERSION, PARENT_ARTIFACT}
+
+          def read(path):
+              with open(path, encoding="utf-8") as f:
+                  return f.read()
+
+          def value(text, found, key):
+              s = found.get(key)
+              return text[s[0]:s[1]].strip() if s else None
+
+          root = "pom.xml"
+          text = read(root)
+          found = spans(text, WANTED)
+          old = value(text, found, VERSION)
+          if not old:
+              sys.exit("::error::pom.xml has no project-level <version> to bump.")
+          m = re.match(r"^(\d+)\.(\d+)", old)
+          if not m:
+              sys.exit(f"::error::Version '{old}' does not start with MAJOR.MINOR.")
+          new = f"{m.group(1)}.{int(m.group(2)) + 1}.0-SNAPSHOT"
+          root_artifact = value(text, found, ARTIFACT)
+
+          poms = subprocess.run(["git", "ls-files", "pom.xml", "*/pom.xml"],
+                                capture_output=True, text=True, check=True).stdout.split()
+          changed = []
+          for pom in poms:
+              text = read(pom)
+              found = spans(text, WANTED)
+              edits = []
+              if value(text, found, VERSION) == old:
+                  edits.append(found[VERSION])
+              # Child modules reference the root project as their parent
+              if (pom != root
+                      and value(text, found, PARENT_ARTIFACT) == root_artifact
+                      and value(text, found, PARENT_VERSION) == old):
+                  edits.append(found[PARENT_VERSION])
+              if not edits:
+                  continue
+              for start, end in sorted(edits, reverse=True):
+                  text = text[:start] + new + text[end:]
+              with open(pom, "w", encoding="utf-8") as f:
+                  f.write(text)
+              changed.append(pom)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"old_version={old}\nnew_version={new}\n")
+          print(f"Version {old} -> {new} in: {', '.join(changed)}")
+          PY
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          NEW_VERSION="$(grep -m1 '^new_version=' "$GITHUB_OUTPUT" | cut -d= -f2-)"
+          git add -A -- '*pom.xml'
+          # [skip ci] keeps push-triggered workflows (the deploy workflow) from starting
+          git commit -m "Bump version to $NEW_VERSION [skip ci]"
+          git show --stat HEAD
+
+      - name: Dry run summary
+        if: inputs.dry-run
+        env:
+          ARCHIVE_BRANCH: ${{ steps.resolve.outputs.archive_branch }}
+          OLD_VERSION: ${{ steps.bump.outputs.old_version }}
+          NEW_VERSION: ${{ steps.bump.outputs.new_version }}
+        run: |
+          {
+            echo "### $TARGET_REPO (dry run: nothing was changed)"
+            echo "- Would rename \`$OLD_DEVELOP\` → \`$ARCHIVE_BRANCH\`"
+            echo "- Would recreate \`$OLD_DEVELOP\` from \`$SOURCE_BRANCH\` and make it the default branch"
+            echo "- Would bump version \`$OLD_VERSION\` → \`$NEW_VERSION\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          git show HEAD
+
+      - name: Rename develop
+        id: rename
+        if: ${{ !inputs.dry-run }}
+        env:
+          ARCHIVE_BRANCH: ${{ steps.resolve.outputs.archive_branch }}
+        run: |
+          set -euo pipefail
+          gh api -X POST "repos/$TARGET_REPO/branches/$OLD_DEVELOP/rename" \
+            -f new_name="$ARCHIVE_BRANCH" >/dev/null
+          echo "renamed=true" >> "$GITHUB_OUTPUT"
+
+          # Renaming the default branch completes in the background; wait for the old ref to go
+          for i in $(seq 1 30); do
+            if ! git ls-remote --exit-code --heads origin "$OLD_DEVELOP" >/dev/null 2>&1; then
+              echo "Renamed '$OLD_DEVELOP' -> '$ARCHIVE_BRANCH'"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::'$OLD_DEVELOP' still exists in $TARGET_REPO 60s after the rename."
+          exit 1
+
+      - name: Push new develop
+        id: push
+        if: ${{ !inputs.dry-run }}
+        run: |
+          set -euo pipefail
+          git push origin "HEAD:refs/heads/$OLD_DEVELOP"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Make develop the default branch
+        if: ${{ !inputs.dry-run }}
+        run: |
+          set -euo pipefail
+          gh api -X PATCH "repos/$TARGET_REPO" -f default_branch="$OLD_DEVELOP" \
+            --jq '"Default branch is now " + .default_branch'
+
+      - name: Summary
+        if: ${{ !inputs.dry-run }}
+        env:
+          ARCHIVE_BRANCH: ${{ steps.resolve.outputs.archive_branch }}
+          OLD_VERSION: ${{ steps.bump.outputs.old_version }}
+          NEW_VERSION: ${{ steps.bump.outputs.new_version }}
+          SHA: ${{ steps.push.outputs.sha }}
+        run: |
+          {
+            echo "### $TARGET_REPO: rotated develop onto \`$SOURCE_BRANCH\`"
+            echo "- Renamed old \`$OLD_DEVELOP\` → \`$ARCHIVE_BRANCH\`"
+            echo "- Recreated \`$OLD_DEVELOP\` from \`$SOURCE_BRANCH\` (\`$SHA\`) and made it the default branch"
+            echo "- Version \`$OLD_VERSION\` → \`$NEW_VERSION\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Roll back rename on failure
+        if: ${{ failure() && steps.rename.outputs.renamed == 'true' && steps.push.outputs.sha == '' }}
+        env:
+          ARCHIVE_BRANCH: ${{ steps.resolve.outputs.archive_branch }}
+        run: |
+          # develop was renamed but the new develop was never pushed: put the old one back
+          if git ls-remote --exit-code --heads origin "$OLD_DEVELOP" >/dev/null 2>&1; then
+            echo "::warning::'$OLD_DEVELOP' exists in $TARGET_REPO; not rolling back."
+            exit 0
+          fi
+          gh api -X POST "repos/$TARGET_REPO/branches/$ARCHIVE_BRANCH/rename" \
+            -f new_name="$OLD_DEVELOP" >/dev/null
+          echo "::warning::Rolled back: renamed '$ARCHIVE_BRANCH' back to '$OLD_DEVELOP' in $TARGET_REPO."
